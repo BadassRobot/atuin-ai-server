@@ -1,6 +1,11 @@
 # The port the service is started on.
 port = 8080
 
+## Optional. The IP address to listen on; without it the server listens on
+## every interface. "127.0.0.1" keeps it to this machine, e.g. behind a
+## TLS-terminating reverse proxy.
+#host = "127.0.0.1"
+
 # OpenAI-compatible chat completions endpoint. host.docker.internal reaches the
 # Docker host from inside the server's container; outside Docker, use localhost.
 endpoint = "http://host.docker.internal:11434/v1"
