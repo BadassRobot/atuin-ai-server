@@ -4,6 +4,7 @@
 //! migrations, so an Atuin newer than this client can keep moving the schema forward. Only the
 //! columns below are read; a database older than Atuin 18.13 (no `author`) can't be searched.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,6 +18,13 @@ const KNOWN_AGENTS: &[&str] =
 
 /// The user half Atuin gives a legacy `hostname` that has none.
 const UNKNOWN_USER: &str = "unknown-user";
+
+/// How many of the newest matches [`HistoryDb::search_best`] ranks.
+///
+/// Agents' scripts are long enough to hold almost any words, and there are many of them: the plain
+/// `atuin sync` a user ran can be older than dozens of scripts that mention both words. So the best
+/// match is looked for among far more commands than a page shows.
+const RANKED_CANDIDATES: i64 = 1000;
 
 const HISTORY_COLUMNS: &str =
     "id, timestamp, duration, exit, command, cwd, session, hostname, author, intent, author_kind";
@@ -234,11 +242,65 @@ impl HistoryDb {
         query: &str,
         limit: i64,
     ) -> sqlx::Result<Vec<History>> {
+        let results = self.fetch(mode, filter, context, query, None, limit).await?;
+        Ok(match mode {
+            SearchMode::FullText => results,
+            SearchMode::Fuzzy => rank_fuzzy(query, results),
+        })
+    }
+
+    /// The `limit` best full-text matches for `query`, ranked by [`rank_best`].
+    pub async fn search_best(
+        &self,
+        filter: FilterMode,
+        context: &Context,
+        query: &str,
+        limit: i64,
+    ) -> sqlx::Result<Vec<History>> {
+        let mode = SearchMode::FullText;
+        if !has_fuzzy_terms(query) {
+            return self.fetch(mode, filter, context, query, None, limit).await;
+        }
+
+        let candidates = limit.max(RANKED_CANDIDATES);
+        let mut results = self.fetch(mode, filter, context, query, None, candidates).await?;
+        // More match than were fetched: the command that is the query, and those that start with it,
+        // rank first however old they are, so get those too.
+        if i64::try_from(results.len()).is_ok_and(|len| len >= candidates) {
+            let mut fetched: HashSet<String> = results.iter().map(|h| h.id.clone()).collect();
+            let whole = leading_glob(query);
+            for glob in [format!("{whole}*"), whole] {
+                let leading = self.fetch(mode, filter, context, query, Some(&glob), limit).await?;
+                results.extend(leading.into_iter().filter(|h| fetched.insert(h.id.clone())));
+            }
+            results.sort_by_key(|h| std::cmp::Reverse(h.timestamp));
+        }
+
+        let mut results = rank_best(query, results);
+        results.truncate(usize::try_from(limit).unwrap_or(0));
+        Ok(results)
+    }
+
+    /// The newest run of each distinct command matching `query`, newest first. With `glob`, only
+    /// commands that match it whole, the space around them aside.
+    async fn fetch(
+        &self,
+        mode: SearchMode,
+        filter: FilterMode,
+        context: &Context,
+        query: &str,
+        glob: Option<&str>,
+        limit: i64,
+    ) -> sqlx::Result<Vec<History>> {
         // Each command's newest entry, as a correlated NOT EXISTS rather than a GROUP BY, so the
         // timestamp-ordered scan stops after `limit` commands instead of aggregating the table.
         let mut sql =
             QueryBuilder::<Sqlite>::new(format!("SELECT {HISTORY_COLUMNS} FROM history f"));
         push_conditions(&mut sql, "f", mode, filter, context, query);
+        if let Some(glob) = glob {
+            sql.push(" AND trim(f.command, ' ' || char(9, 10, 13)) GLOB ");
+            sql.push_bind(glob.to_owned());
+        }
         sql.push(" AND NOT EXISTS (SELECT 1 FROM history f2");
         push_conditions(&mut sql, "f2", mode, filter, context, query);
         sql.push(
@@ -248,11 +310,7 @@ impl HistoryDb {
         sql.push_bind(limit);
 
         let rows = sql.build().fetch_all(&self.pool).await?;
-        let results = rows.iter().map(History::from_row).collect::<sqlx::Result<Vec<_>>>()?;
-        Ok(match mode {
-            SearchMode::FullText => results,
-            SearchMode::Fuzzy => rank_fuzzy(query, results),
-        })
+        rows.iter().map(History::from_row).collect()
     }
 }
 
@@ -325,6 +383,43 @@ fn push_conditions(
     }
 }
 
+/// A `GLOB` pattern for the command that is `query`, with each term's smart case.
+fn leading_glob(query: &str) -> String {
+    let term_glob = |term: &str| {
+        if term.chars().any(char::is_uppercase) {
+            return escape_glob(term);
+        }
+        term.chars()
+            .map(|ch| match ch.to_ascii_uppercase() {
+                upper if upper == ch => escape_glob(ch.encode_utf8(&mut [0; 4])),
+                upper => format!("[{ch}{upper}]"),
+            })
+            .collect()
+    };
+    query.split_whitespace().map(term_glob).collect::<Vec<String>>().join(" ")
+}
+
+/// What follows `query` in a `command` that starts with it, as [`leading_glob`] matches.
+fn after_leading<'a>(query: &str, command: &'a str) -> Option<&'a str> {
+    let mut rest = command.trim_matches([' ', '\t', '\n', '\r']);
+    for (i, term) in query.split_whitespace().enumerate() {
+        if i > 0 {
+            rest = rest.strip_prefix(' ')?;
+        }
+        let (head, tail) = rest.split_at_checked(term.len())?;
+        let matches = if term.chars().any(char::is_uppercase) {
+            head == term
+        } else {
+            head.eq_ignore_ascii_case(term)
+        };
+        if !matches {
+            return None;
+        }
+        rest = tail;
+    }
+    Some(rest)
+}
+
 /// `term`'s characters, each escaped, with `wildcard` around and between them: `%a%b%`.
 fn spread(term: &str, wildcard: &str, escape: fn(&str) -> String) -> String {
     let mut pattern = wildcard.to_owned();
@@ -362,14 +457,29 @@ pub fn has_fuzzy_terms(query: &str) -> bool {
     query.split_whitespace().next().is_some()
 }
 
+/// The length of the shortest part of `command` that holds the characters of `query`'s terms in
+/// order, or `usize::MAX` when it doesn't hold them.
+fn span(query: &str, command: &str) -> usize {
+    let query: Vec<char> = query.split_whitespace().flat_map(str::chars).collect();
+    let command: Vec<char> = command.chars().collect();
+    minspan::minspan::span(&query, &command).map_or(usize::MAX, |(from, to)| 1 + to - from)
+}
+
 /// Rank `results` tightest match first: by the shortest span of each command that holds the
 /// query's characters in order. A command that doesn't hold them sorts last.
 #[must_use]
 pub fn rank_fuzzy(query: &str, mut results: Vec<History>) -> Vec<History> {
-    let query: Vec<char> = query.split_whitespace().flat_map(str::chars).collect();
-    results.sort_by_cached_key(|history| {
-        let command: Vec<char> = history.command.chars().collect();
-        minspan::minspan::span(&query, &command).map_or(usize::MAX, |(from, to)| 1 + to - from)
+    results.sort_by_cached_key(|history| span(query, &history.command));
+    results
+}
+
+/// Rank `results` best match first: the command that is the query, then those that start with it,
+/// then the rest as [`rank_fuzzy`] does. Equally good matches keep their order.
+fn rank_best(query: &str, mut results: Vec<History>) -> Vec<History> {
+    results.sort_by_cached_key(|history| match after_leading(query, &history.command) {
+        Some("") => (0, 0),
+        Some(_) => (1, 0),
+        None => (2, span(query, &history.command)),
     });
     results
 }
@@ -487,6 +597,95 @@ mod tests {
             .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].cwd, "/repo/src");
+    }
+
+    /// [`db`] with an old `atuin sync`, and `newer` scripts after it that hold both words.
+    async fn db_with_scripts(newer: i64) -> (tempfile::TempDir, HistoryDb) {
+        let (dir, db) = db().await;
+        let options = SqliteConnectOptions::new().filename(dir.path().join("history.db"));
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < ?) INSERT \
+             INTO history (id, timestamp, duration, exit, command, cwd, session, hostname) SELECT \
+             'script' || i, 100 + i, 1, 0, CASE i WHEN 0 THEN 'atuin sync' WHEN 1 THEN 'atuin \
+             sync --force' ELSE 'echo ' || i || '; atuin sync' END, '/', 's1', 'box:me' FROM n",
+        )
+        .bind(newer + 1)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        (dir, db)
+    }
+
+    #[rstest]
+    #[case::among_the_candidates(80)]
+    #[case::older_than_every_candidate(RANKED_CANDIDATES + 80)]
+    #[tokio::test]
+    async fn best_match_is_found_behind_newer_scripts(#[case] newer: i64) {
+        let (_dir, db) = db_with_scripts(newer).await;
+        let results =
+            db.search_best(FilterMode::Host, &context(), " atuin  sync", 3).await.unwrap();
+        let newest_script = format!("echo {}; atuin sync", newer + 1);
+        assert_eq!(commands(&results), ["atuin sync", "atuin sync --force", &newest_script]);
+    }
+
+    #[rstest]
+    #[case::lowercase("echo", "  Echo ")]
+    #[case::per_term_case("echo 5", "ECHO 5")]
+    #[case::glob_characters("echo [*]?", "echo [*]?")]
+    #[tokio::test]
+    async fn exact_match_is_found_behind_newer_longer_ones(
+        #[case] query: &str,
+        #[case] exact: &str,
+    ) {
+        let (dir, db) = db_with_scripts(0).await;
+        let options = SqliteConnectOptions::new().filename(dir.path().join("history.db"));
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < ?) INSERT \
+             INTO history (id, timestamp, duration, exit, command, cwd, session, hostname) SELECT \
+             'long' || i, 1000 + i, 1, 0, CASE i WHEN 0 THEN ? ELSE ? || ' ' || i END, '/', 's1', \
+             'box:me' FROM n",
+        )
+        .bind(RANKED_CANDIDATES + 50)
+        .bind(exact)
+        .bind(query)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        let results = db.search_best(FilterMode::Global, &context(), query, 2).await.unwrap();
+        let newest = format!("{query} {}", RANKED_CANDIDATES + 50);
+        assert_eq!(commands(&results), [exact, &newest]);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn best_match_of_an_empty_query_is_the_newest(
+        #[future] db: (tempfile::TempDir, HistoryDb),
+    ) {
+        let (_dir, db) = db.await;
+        let results = db.search_best(FilterMode::Global, &context(), " ", 2).await.unwrap();
+        assert_eq!(commands(&results), ["echo 100%_done", "Cargo.toml edit"]);
+    }
+
+    #[rstest]
+    #[case::starts_with_before_tighter("git push", &["x; git push", "git  push", "git push -f"], &["git push -f", "x; git push", "git  push"])]
+    #[case::equal_matches_stay_newest_first("git", &["git log", "echo git", "git add"], &["git log", "git add", "echo git"])]
+    #[case::ignores_case("make", &["x make", "MAKE all"], &["MAKE all", "x make"])]
+    #[case::smart_case("Make", &["x Make", "make Make"], &["x Make", "make Make"])]
+    #[case::smart_case_is_per_term("git -B main", &["git -B main -f", "git -B Main"], &["git -B Main", "git -B main -f"])]
+    #[case::case_does_not_break_ties("make", &["MAKE all", "make test"], &["MAKE all", "make test"])]
+    #[case::space_around_a_command("make", &["make x", " make\n"], &[" make\n", "make x"])]
+    #[case::multibyte("é", &["aé", "é b"], &["é b", "aé"])]
+    fn best_ranks_leading_matches_first(
+        #[case] query: &str,
+        #[case] newest_first: &[&str],
+        #[case] expected: &[&str],
+    ) {
+        let ranked = rank_best(query, newest_first.iter().copied().map(history).collect());
+        assert_eq!(commands(&ranked), expected);
     }
 
     #[rstest]

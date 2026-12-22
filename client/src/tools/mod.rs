@@ -1170,11 +1170,12 @@ impl AtuinHistoryToolCall {
         // recent commands with the letters anywhere in order, so a short query
         // like `pscale` is buried under long heredocs that happen to spell it
         // out. Fuzzy matches only fill what is left of the page.
-        let search = |mode| db.search(mode, search_mode.into(), &context, &self.query, fetch);
-        // Full-text results come back newest first; rank them as fuzzy ones
-        // are, tightest match first.
-        let mut results = match search(SearchMode::FullText).await {
-            Ok(results) => history::rank_fuzzy(&self.query, results),
+        // The substring matches are ranked over many more commands than the
+        // page holds, or newer scripts that mention every term would push the
+        // plain command off it.
+        let filter = search_mode.into();
+        let mut results = match db.search_best(filter, &context, &self.query, fetch).await {
+            Ok(results) => results,
             Err(e) => return ToolOutcome::Error(format!("History search failed: {e}")),
         };
         // The clamp keeps this in 1..=MAX_HISTORY_RESULTS, so the conversion
@@ -1184,7 +1185,8 @@ impl AtuinHistoryToolCall {
         // A page with room, or exactly full (to know whether more exist), is
         // topped up; an empty query matches the same either way.
         if exact <= page_size && history::has_fuzzy_terms(&self.query) {
-            let loose = match search(SearchMode::Fuzzy).await {
+            let loose = db.search(SearchMode::Fuzzy, filter, &context, &self.query, fetch).await;
+            let loose = match loose {
                 Ok(loose) => loose,
                 Err(e) => return ToolOutcome::Error(format!("History search failed: {e}")),
             };

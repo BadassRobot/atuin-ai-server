@@ -70,6 +70,9 @@ fail?").
 Each query term matches as a substring first, then fuzzily (its letters in order), with smart
 case: a term with an uppercase letter matches case-sensitively.
 
+The command that is the query comes first, then those that start with it, then the ones that hold
+its terms closest together; equally good matches are newest first.
+
 **Rule:** `AtuinHistory`
 
 **Capability:** `capabilities.enable_history_search`
