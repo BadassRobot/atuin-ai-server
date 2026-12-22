@@ -3,10 +3,11 @@ use time::macros::format_description;
 
 use crate::history::History;
 
-/// The local UTC offset, or UTC when it can't be determined.
+/// The local UTC offset when `history` ran, or UTC when it can't be determined. Not today's: a
+/// command from the other half of a daylight saving year would be an hour off.
 #[must_use]
-pub fn local_offset() -> UtcOffset {
-    UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC)
+pub fn local_offset(history: &History) -> UtcOffset {
+    UtcOffset::local_offset_at(history.timestamp).unwrap_or(UtcOffset::UTC)
 }
 
 pub fn format_last_command(history: &History, local_offset: UtcOffset) -> String {
@@ -130,6 +131,18 @@ mod tests {
         assert!(
             format_history_search_result(1, &history(0), UtcOffset::UTC).contains("`cargo test`")
         );
+    }
+
+    /// Summer and winter differ only where the machine's time zone has daylight saving time, as with
+    /// `TZ=America/Los_Angeles`.
+    #[rstest]
+    #[case::winter(1_767_225_600)]
+    #[case::summer(1_782_864_000)]
+    fn local_offset_is_the_one_in_force_when_the_command_ran(#[case] unix: i64) {
+        let mut history = history(0);
+        history.timestamp = time::OffsetDateTime::from_unix_timestamp(unix).unwrap();
+        let expected = UtcOffset::local_offset_at(history.timestamp).unwrap();
+        assert_eq!(local_offset(&history), expected);
     }
 
     #[rstest]

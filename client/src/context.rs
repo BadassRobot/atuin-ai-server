@@ -113,7 +113,7 @@ impl ClientContext {
         if let Some(history) = last_command {
             ctx["last_command"] = serde_json::json!(crate::history_format::format_last_command(
                 history,
-                crate::history_format::local_offset(),
+                crate::history_format::local_offset(history),
             ));
         }
 

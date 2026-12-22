@@ -1217,12 +1217,11 @@ impl AtuinHistoryToolCall {
             return ToolOutcome::Success(msg);
         }
 
-        let local_offset = crate::history_format::local_offset();
-
         let mut formatted: Vec<String> = results
             .iter()
             .enumerate()
             .map(|(i, history)| {
+                let local_offset = crate::history_format::local_offset(history);
                 crate::history_format::format_history_search_result(i + 1, history, local_offset)
             })
             .collect();
