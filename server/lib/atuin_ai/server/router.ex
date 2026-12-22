@@ -12,7 +12,10 @@ defmodule AtuinAI.Server.Router do
 
   plug(:match)
   plug(:auth)
-  plug(Plug.Parsers, parsers: [:json], json_decoder: JSON)
+  # A chat request carries the whole conversation, tool output included. Plug
+  # 1.21 lowered the JSON parser's default from 8 MB to 1 MB; the engine has a
+  # limit of its own, in tokens, which it explains to the client.
+  plug(Plug.Parsers, parsers: [{:json, length: 8_000_000}], json_decoder: JSON)
   plug(:dispatch)
 
   post "/api/cli/chat" do

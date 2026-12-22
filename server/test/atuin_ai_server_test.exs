@@ -169,6 +169,23 @@ defmodule AtuinAI.ServerTest do
     assert Plug.Conn.get_req_header(upstream_conn, "authorization") == []
   end
 
+  # The engine has its own limit, in tokens, and says so in its answer. The body
+  # parser must let the request through to it rather than answer with a bare 413.
+  test "a body over 1 MB reaches the engine", %{server_port: port} do
+    content = String.duplicate("x", 2_000_000)
+    body = JSON.encode!(%{"messages" => [%{"role" => "user", "content" => content}]})
+
+    assert {:ok, {{_, 400, _}, _headers, response}} =
+             :httpc.request(
+               :post,
+               {~c"http://localhost:#{port}/api/cli/chat", [], ~c"application/json", body},
+               [],
+               []
+             )
+
+    assert %{"error" => "conversation_too_large"} = JSON.decode!(to_string(response))
+  end
+
   test "an upstream HTTP error fails the turn fast with a generic error event", %{
     server_port: port
   } do
@@ -287,7 +304,7 @@ defmodule AtuinAI.ServerTest do
 
   # Loads a minimal config with `top` prepended to it.
   defp load_config(name, top) do
-    config_path = Path.join(System.tmp_dir!(), name)
+    config_path = Path.join(System.tmp_dir!(), "#{System.pid()}_#{name}")
 
     File.write!(config_path, """
     #{top}endpoint = "http://localhost:9/v1"
